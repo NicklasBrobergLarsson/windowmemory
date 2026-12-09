@@ -21,10 +21,10 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const TRACK_EPSILON = 2;          // px; ignore sub-pixel jitter when comparing rects
 const DRIFT_EPSILON = 4;          // px; a window counts as "moved" beyond this
-const WAKE_WINDOW_US = 30 * 1000 * 1000; // monitor/workarea changes within 30s of a blank can re-trigger restore
-const SETTLE_MS = 800;            // wait this long after the last layout change before restoring
+const WAKE_WINDOW_US = 45 * 1000 * 1000; // monitor/workarea changes within 45s of a blank can re-trigger restore
+const SETTLE_MS = 2000;           // wait this long after the last layout change before restoring
 const WAKE_PASS_MS = 1500;        // one pass shortly after wake even without layout events
-const FINALIZE_S = 30;            // stop managing the wake this many seconds after wake
+const FINALIZE_S = 45;            // stop managing the wake this many seconds after wake
 const MIN_VISIBLE_FRACTION = 0.2; // saved rect must overlap a work area by at least this fraction
 
 function rectOf(win) {
@@ -39,7 +39,7 @@ function rectsEqual(a, b, eps = TRACK_EPSILON) {
 
 export default class WindowMemoryExtension {
     enable() {
-        console.log('[window-memory] enabled (v7)');
+        console.log('[window-memory] enabled (v8)');
         this._saved = new Map();      // Meta.Window -> { rect, ids: [] }
         this._snapshot = null;        // Map taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
@@ -154,6 +154,8 @@ export default class WindowMemoryExtension {
     }
 
     _noteLayoutEvent() {
+        const n = global.display.get_n_monitors();
+        console.log(`[window-memory] layout event: ${n} monitor(s)`);
         if (!this._snapshot || !this._blankedAtUs)
             return;
         if (GLib.get_monotonic_time() - this._blankedAtUs > WAKE_WINDOW_US)
