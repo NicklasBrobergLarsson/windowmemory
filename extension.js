@@ -38,7 +38,7 @@ function rectsEqual(a, b, eps = TRACK_EPSILON) {
 
 export default class WindowMemoryExtension {
     enable() {
-        console.log('[window-memory] enabled (v4)');
+        console.log('[window-memory] enabled (v5)');
         this._saved = new Map();      // Meta.Window -> rect (rolling, pre-blank state)
         this._snapshot = null;        // deep copy taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
