@@ -38,7 +38,7 @@ function rectsEqual(a, b, eps = TRACK_EPSILON) {
 
 export default class WindowMemoryExtension {
     enable() {
-        console.log('[window-memory] enabled (v3)');
+        console.log('[window-memory] enabled (v4)');
         this._saved = new Map();      // Meta.Window -> rect (rolling, pre-blank state)
         this._snapshot = null;        // deep copy taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
@@ -50,51 +50,23 @@ export default class WindowMemoryExtension {
             this._track(win);
         this._signals.push([global.display, global.display.connect('window-created', (_d, win) => this._track(win))]);
 
-        // Screen blank can surface as (a) the screensaver locking, or (b) a
-        // DPMS power-save transition on the Mutter side. Listen to both; the
-        // second is what fires on most blank configurations.
-        this._screensaverSub = Gio.DBus.session.signal_subscribe(
-            'org.gnome.ScreenSaver',
-            'org.gnome.ScreenSaver',
-            'ActiveChanged',
-            '/org/gnome/ScreenSaver',
-            null,
-            Gio.DBusSignalFlags.NONE,
-            (_conn, _sender, _path, _iface, _signal, params) => {
-                let active = false;
-                try {
-                    active = params.get_child_value(0).get_boolean();
-                } catch (e) {
-                    logError(e, 'window-memory: bad ActiveChanged payload');
-                    return;
-                }
-                this._onBlank(active);
+        // The screen blank/lock is owned by the Shell itself, so the D-Bus
+        // signals it emits never reach in-process subscribers (a process does
+        // not receive its own signals). Listen to the Shell's internal
+        // ScreenShield object instead: 'active-changed' fires on both DPMS
+        // blanks and lock/unlock, covering both paths. The org.gnome.ScreenSaver
+        // service is a separate re-exporter, but we prefer the internal one.
+        this._screenShield = Main.screenShield ?? null;
+        if (this._screenShield) {
+            this._screenShieldId = this._screenShield.connect('active-changed', () => {
+                this._onBlank(this._screenShield.active);
             });
-        this._powerSaveSub = Gio.DBus.session.signal_subscribe(
-            'org.gnome.Mutter.DisplayConfig',
-            'org.freedesktop.DBus.Properties',
-            'PropertiesChanged',
-            '/org/gnome/Mutter/DisplayConfig',
-            null,
-            Gio.DBusSignalFlags.NONE,
-            (_conn, _sender, _path, _iface, _signal, params) => {
-                try {
-                    const unpacked = params.deep_unpack();
-                    if (unpacked[0] !== 'org.gnome.Mutter.DisplayConfig')
-                        return;
-                    const changed = unpacked[1] || {};
-                    if (!('PowerSaveMode' in changed))
-                        return;
-                    let mode = changed.PowerSaveMode;
-                    if (mode && typeof mode === 'object' && mode.deep_unpack)
-                        mode = mode.deep_unpack();
-                    this._onBlank(mode !== 0);
-                } catch (e) {
-                    logError(e, 'window-memory: bad PowerSaveMode payload');
-                }
-            });
+        } else {
+            console.warn('[window-memory] Main.screenShield unavailable — wake/restore disabled');
+        }
 
         // Monitors re-enumerating shortly after a blank is our other wake cue.
+        console.log('[window-memory] subscriptions armed');
         this._monitorsChangedId = global.backend.get_monitor_manager().connect('monitors-changed', () => {
             const now = GLib.get_monotonic_time();
             if (this._blankedAtUs && now - this._blankedAtUs < MONITOR_CHANGE_WINDOW_US)
@@ -111,14 +83,11 @@ export default class WindowMemoryExtension {
         }
         this._signals = [];
 
-        if (this._screensaverSub) {
-            Gio.DBus.session.signal_unsubscribe(this._screensaverSub);
-            this._screensaverSub = null;
+        if (this._screenShield && this._screenShieldId) {
+            try { this._screenShield.disconnect(this._screenShieldId); } catch (e) { /* gone */ }
+            this._screenShieldId = null;
         }
-        if (this._powerSaveSub) {
-            Gio.DBus.session.signal_unsubscribe(this._powerSaveSub);
-            this._powerSaveSub = null;
-        }
+        this._screenShield = null;
         if (this._monitorsChangedId) {
             global.backend.get_monitor_manager().disconnect(this._monitorsChangedId);
             this._monitorsChangedId = null;
@@ -162,6 +131,7 @@ export default class WindowMemoryExtension {
     }
 
     _onBlank(blanked) {
+        console.log(`[window-memory] _onBlank(${blanked})`);
         if (blanked) {
             // Screen blanked: freeze tracking and snapshot once. Ignore
             // repeat blank signals until we wake.
