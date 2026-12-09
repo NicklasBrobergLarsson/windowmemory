@@ -3,28 +3,29 @@
 // clamps/moves windows as a side effect.
 //
 // How it works:
-//   1. Continuously track each normal window's frame rect
-//      (position-changed / size-changed / window-created / unmanaged).
-//   2. When the screensaver activates (screen blank / DPMS off), take a
-//      deep snapshot of all tracked rects.
-//   3. When the screen wakes (screensaver deactivates, or monitors-changed
-//      shortly after a blank), wait for GNOME to re-layout, then move any
-//      window that drifted back to its snapshot rect — provided the old
-//      rect still fits inside some current work area.
+//   1. Continuously track each normal window's frame rect.
+//   2. When the screen blanks (screen shield activates — DPMS or lock),
+//      take a deep snapshot of all tracked rects.
+//   3. On wake, and on every workareas/monitors change within 30s of the
+//      blank, restore any window that drifted from its snapshot rect —
+//      but only after the layout settles (debounced), never mid-shuffle,
+//      and only for windows whose saved rect still fits a current work area.
 //
-// Skips: maximized, fullscreen and minimized windows; windows whose saved
-// rect no longer fits any monitor.
+// Skips: maximized, fullscreen and minimized windows; rects that no longer
+// fit any monitor.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const RESTORE_PASSES_MS = [1000, 2500, 5000, 8000, 12000, 16000]; // keep correcting for as long as the wake re-layout may still be settling
-const TRACK_EPSILON = 2;         // px; ignore sub-pixel jitter when comparing rects
-const DRIFT_EPSILON = 4;         // px; a window counts as "moved" beyond this
-const MONITOR_CHANGE_WINDOW_US = 25 * 1000 * 1000; // monitors-changed counts as wake within 25s of a blank
-const MIN_VISIBLE_FRACTION = 0.2; // saved rect must overlap some work area by at least this fraction to be restorable
+const TRACK_EPSILON = 2;          // px; ignore sub-pixel jitter when comparing rects
+const DRIFT_EPSILON = 4;          // px; a window counts as "moved" beyond this
+const WAKE_WINDOW_US = 30 * 1000 * 1000; // monitor/workarea changes within 30s of a blank can re-trigger restore
+const SETTLE_MS = 800;            // wait this long after the last layout change before restoring
+const WAKE_PASS_MS = 1500;        // one pass shortly after wake even without layout events
+const FINALIZE_S = 30;            // stop managing the wake this many seconds after wake
+const MIN_VISIBLE_FRACTION = 0.2; // saved rect must overlap a work area by at least this fraction
 
 function rectOf(win) {
     const r = win.get_frame_rect();
@@ -38,46 +39,43 @@ function rectsEqual(a, b, eps = TRACK_EPSILON) {
 
 export default class WindowMemoryExtension {
     enable() {
-        console.log('[window-memory] enabled (v6)');
-        this._saved = new Map();      // Meta.Window -> rect (rolling, pre-blank state)
-        this._snapshot = null;        // deep copy taken when the screen blanks
+        console.log('[window-memory] enabled (v7)');
+        this._saved = new Map();      // Meta.Window -> { rect, ids: [] }
+        this._snapshot = null;        // Map taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
-        this._restoreTimeouts = [];
+        this._frozen = false;
         this._signals = [];
+        this._settleTimer = 0;
+        this._finalizeTimer = 0;
 
-        // Track all normal windows, including existing ones.
         for (const win of global.display.list_all_windows())
             this._track(win);
         this._signals.push([global.display, global.display.connect('window-created', (_d, win) => this._track(win))]);
 
-        // The screen blank/lock is owned by the Shell itself, so the D-Bus
-        // signals it emits never reach in-process subscribers (a process does
-        // not receive its own signals). Listen to the Shell's internal
-        // ScreenShield object instead: 'active-changed' fires on both DPMS
-        // blanks and lock/unlock, covering both paths. The org.gnome.ScreenSaver
-        // service is a separate re-exporter, but we prefer the internal one.
+        // GNOME Shell owns blanking; Main.screenShield emits 'active-changed'
+        // on both DPMS blanks and lock/unlock (verified in shell source).
         this._screenShield = Main.screenShield ?? null;
         if (this._screenShield) {
             this._screenShieldId = this._screenShield.connect('active-changed', () => {
                 this._onBlank(this._screenShield.active);
             });
         } else {
-            console.warn('[window-memory] Main.screenShield unavailable — wake/restore disabled');
+            console.warn('[window-memory] Main.screenShield unavailable — blank/wake detection disabled');
         }
 
-        // Monitors re-enumerating shortly after a blank is our other wake cue.
-        console.log('[window-memory] subscriptions armed');
-        this._monitorsChangedId = global.backend.get_monitor_manager().connect('monitors-changed', () => {
-            const now = GLib.get_monotonic_time();
-            if (this._blankedAtUs && now - this._blankedAtUs < MONITOR_CHANGE_WINDOW_US)
-                this._scheduleRestore();
-        });
+        // Layout changes are the actual moments GNOME moves our windows.
+        this._signals.push([global.display, global.display.connect('workareas-changed', () => this._noteLayoutEvent())]);
+        this._signals.push([global.backend.get_monitor_manager(), global.backend.get_monitor_manager().connect('monitors-changed', () => this._noteLayoutEvent())]);
     }
 
     disable() {
-        for (const id of this._restoreTimeouts)
-            GLib.source_remove(id);
-        this._restoreTimeouts = [];
+        for (const t of [this._settleTimer, this._finalizeTimer]) {
+            if (t) {
+                try { GLib.source_remove(t); } catch (e) { /* already gone */ }
+            }
+        }
+        this._settleTimer = 0;
+        this._finalizeTimer = 0;
         for (const [obj, id] of this._signals) {
             try { obj.disconnect(id); } catch (e) { /* already gone */ }
         }
@@ -88,10 +86,7 @@ export default class WindowMemoryExtension {
             this._screenShieldId = null;
         }
         this._screenShield = null;
-        if (this._monitorsChangedId) {
-            global.backend.get_monitor_manager().disconnect(this._monitorsChangedId);
-            this._monitorsChangedId = null;
-        }
+
         for (const [win, entry] of this._saved)
             for (const id of entry.ids) {
                 try { win.disconnect(id); } catch (e) { /* window disposed */ }
@@ -105,24 +100,17 @@ export default class WindowMemoryExtension {
             return;
         if (this._saved.has(win))
             return;
-        const entry = {
-            rect: rectOf(win),
-            ids: [],
-        };
+        const entry = { rect: rectOf(win), ids: [] };
         const onChange = () => {
             if (this._frozen)
                 return;
             try {
                 entry.rect = rectOf(win);
-            } catch (e) {
-                // window died mid-signal; cleanup happens on unmanaged
-            }
+            } catch (e) { /* window died mid-signal */ }
         };
         entry.ids.push(win.connect('position-changed', onChange));
         entry.ids.push(win.connect('size-changed', onChange));
-        entry.ids.push(win.connect('unmanaged', () => {
-            this._saved.delete(win);
-        }));
+        entry.ids.push(win.connect('unmanaged', () => this._saved.delete(win)));
         this._saved.set(win, entry);
     }
 
@@ -133,38 +121,53 @@ export default class WindowMemoryExtension {
     _onBlank(blanked) {
         console.log(`[window-memory] _onBlank(${blanked})`);
         if (blanked) {
-            // Screen blanked: (re)snapshot and freeze tracking. A repeated
-            // blank just re-snapshots the pre-wake state.
             this._blankedAtUs = GLib.get_monotonic_time();
             this._frozen = true;
             this._snapshot = new Map();
             for (const [win, entry] of this._saved)
                 this._snapshot.set(win, { ...entry.rect });
+            this._lastWakeRestore = 0;
             console.log(`[window-memory] screen blanked — snapshot of ${this._snapshot.size} window(s)`);
-            return;
-        }
-        // Woke up.
-        if (this._blankedAtUs) {
-            console.log('[window-memory] wake detected — scheduling restore passes');
-            this._scheduleRestore();
-        }
-    }
-
-    _scheduleRestore() {
-        if (this._restoreTimeouts.length)
-            return; // passes already armed
-        for (const [i, delay] of RESTORE_PASSES_MS.entries()) {
-            const last = i === RESTORE_PASSES_MS.length - 1;
-            const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-                this._restoreTimeouts = this._restoreTimeouts.filter(t => t !== id);
-                this._restore(last);
+            // Hard stop 40s from now in case the wake event never comes.
+            if (this._finalizeTimer)
+                GLib.source_remove(this._finalizeTimer);
+            this._finalizeTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, FINALIZE_S + 10, () => {
+                this._finalize();
                 return GLib.SOURCE_REMOVE;
             });
-            this._restoreTimeouts.push(id);
+            return;
         }
+        // Woke up: one pass shortly, plus settle-debounced passes on layout events.
+        if (!this._blankedAtUs)
+            return;
+        if (this._finalizeTimer)
+            GLib.source_remove(this._finalizeTimer);
+        this._finalizeTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, FINALIZE_S, () => {
+            this._finalize();
+            return GLib.SOURCE_REMOVE;
+        });
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAKE_PASS_MS, () => {
+            this._restorePass('post-wake');
+            return GLib.SOURCE_REMOVE;
+        });
+        console.log('[window-memory] wake detected — restore armed');
     }
 
-    _restore(finalPass = false) {
+    _noteLayoutEvent() {
+        if (!this._snapshot || !this._blankedAtUs)
+            return;
+        if (GLib.get_monotonic_time() - this._blankedAtUs > WAKE_WINDOW_US)
+            return;
+        if (this._settleTimer)
+            return; // a settle window is already open; it will cover this change too
+        this._settleTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_MS, () => {
+            this._settleTimer = 0;
+            this._restorePass('layout settled');
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _restorePass(reason) {
         const snapshot = this._snapshot;
         if (!snapshot)
             return;
@@ -184,13 +187,9 @@ export default class WindowMemoryExtension {
 
                 const cur = rectOf(win);
                 const cls = (win.get_wm_class && win.get_wm_class()) || 'window';
-                if (rectsEqual(cur, rect, DRIFT_EPSILON)) {
-                    console.log(`[window-memory] ${cls}: ok (${cur.x},${cur.y} ${cur.width}x${cur.height})`);
+                if (rectsEqual(cur, rect, DRIFT_EPSILON))
                     continue;
-                }
 
-                // Only restore if the saved rect still makes sense: it must
-                // overlap some current work area by at least MIN_VISIBLE_FRACTION.
                 const savedArea = rect.width * rect.height;
                 const fits = workareas.some(a => {
                     const x = Math.max(rect.x, a.x);
@@ -199,10 +198,12 @@ export default class WindowMemoryExtension {
                     const h = Math.min(rect.y + rect.height, a.y + a.height) - y;
                     return w > 0 && h > 0 && (w * h) >= savedArea * MIN_VISIBLE_FRACTION;
                 });
-                if (!fits)
+                if (!fits) {
+                    console.log(`[window-memory] ${cls}: saved rect off-screen, skipping (${rect.x},${rect.y})`);
                     continue;
+                }
 
-                console.log(`[window-memory] ${cls}: restore (${cur.x},${cur.y} ${cur.width}x${cur.height}) -> (${rect.x},${rect.y} ${rect.width}x${rect.height})`);
+                console.log(`[window-memory] ${cls}: restore (${cur.x},${cur.y} ${cur.width}x${cur.height}) -> (${rect.x},${rect.y} ${rect.width}x${rect.height}) [${reason}]`);
                 win.move_resize_frame(false, rect.x, rect.y, rect.width, rect.height);
                 restored++;
             } catch (e) {
@@ -210,14 +211,15 @@ export default class WindowMemoryExtension {
             }
         }
         if (restored > 0)
-            console.log(`[window-memory] restored ${restored} window(s) after wake`);
-        if (!finalPass)
-            return; // more passes coming; keep frozen until the last one
+            console.log(`[window-memory] restored ${restored} window(s) [${reason}]`);
+    }
+
+    _finalize() {
+        console.log('[window-memory] restore window closed');
         this._frozen = false;
-        this._restoreTimeouts = [];
-        // Keep _snapshot and _blankedAtUs so monitors-changed shortly after
-        // the wake can re-trigger restore passes. Cleared on next blank.
-        // Re-sync rolling rects to reality after the final pass.
+        this._finalizeTimer = 0;
+        this._snapshot = null;
+        this._blankedAtUs = 0;
         for (const [win, entry] of this._saved) {
             try {
                 entry.rect = rectOf(win);
