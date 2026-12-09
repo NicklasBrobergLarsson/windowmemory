@@ -19,9 +19,9 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const TRACK_EPSILON = 2;
 const DRIFT_EPSILON = 8;
-const SETTLE_MS = 2000;          // quiet time after last layout event before acting
+const SETTLE_MS = 1500;          // quiet time after last layout event before acting
 const ADOPT_SINGLE_MS = 1200;    // grace period to adopt single-window moves as user intent
-const WAKE_PASS_MS = 1200;       // one restore pass shortly after wake
+const WAKE_PASS_MS = 300;       // one restore pass shortly after wake
 const WAKE_WINDOW_US = 45 * 1000 * 1000;
 const MIN_VISIBLE_FRACTION = 0.2;
 const MASS_MOVE_COUNT = 2;       // >=2 simultaneous drifts == GNOME re-layout
@@ -50,7 +50,7 @@ function monitorRects() {
 
 export default class WindowMemoryExtension {
     enable() {
-        console.log('[window-memory] enabled (v12)');
+        console.log('[window-memory] enabled (v13)');
         this._home = new Map();      // win -> { rect, monKey, monOrigin }
         this._ids = new Map();       // win -> [signal ids]
         this._signals = [];
