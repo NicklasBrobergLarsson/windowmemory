@@ -20,7 +20,7 @@ import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const RESTORE_DELAY_MS = 1500;   // wait for GNOME to finish re-laying out after wake
+const RESTORE_PASSES_MS = [1000, 3000, 6000]; // re-apply several times: GNOME often re-lays out twice after a wake
 const TRACK_EPSILON = 2;         // px; ignore sub-pixel jitter when comparing rects
 const DRIFT_EPSILON = 4;         // px; a window counts as "moved" beyond this
 const MONITOR_CHANGE_WINDOW_US = 10 * 1000 * 1000; // monitors-changed counts as wake within 10s of a blank
@@ -41,7 +41,7 @@ export default class WindowMemoryExtension {
         this._saved = new Map();      // Meta.Window -> rect (rolling, pre-blank state)
         this._snapshot = null;        // deep copy taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
-        this._restoreTimeout = 0;
+        this._restoreTimeouts = [];
         this._signals = [];
 
         // Track all normal windows, including existing ones.
@@ -102,10 +102,9 @@ export default class WindowMemoryExtension {
     }
 
     disable() {
-        if (this._restoreTimeout) {
-            GLib.source_remove(this._restoreTimeout);
-            this._restoreTimeout = 0;
-        }
+        for (const id of this._restoreTimeouts)
+            GLib.source_remove(id);
+        this._restoreTimeouts = [];
         for (const [obj, id] of this._signals) {
             try { obj.disconnect(id); } catch (e) { /* already gone */ }
         }
@@ -180,17 +179,20 @@ export default class WindowMemoryExtension {
     }
 
     _scheduleRestore() {
-        if (this._restoreTimeout)
-            return; // already queued
-        this._restoreTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESTORE_DELAY_MS, () => {
-            this._restoreTimeout = 0;
-            this._restore();
-            return GLib.SOURCE_REMOVE;
-        });
+        if (this._restoreTimeouts.length)
+            return; // passes already armed
+        for (const [i, delay] of RESTORE_PASSES_MS.entries()) {
+            const last = i === RESTORE_PASSES_MS.length - 1;
+            const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+                this._restoreTimeouts = this._restoreTimeouts.filter(t => t !== id);
+                this._restore(last);
+                return GLib.SOURCE_REMOVE;
+            });
+            this._restoreTimeouts.push(id);
+        }
     }
 
-    _restore() {
-        this._frozen = false;
+    _restore(finalPass = false) {
         const snapshot = this._snapshot;
         if (!snapshot)
             return;
@@ -209,8 +211,11 @@ export default class WindowMemoryExtension {
                     continue;
 
                 const cur = rectOf(win);
-                if (rectsEqual(cur, rect, DRIFT_EPSILON))
-                    continue; // never moved — nothing to do
+                const cls = (win.get_wm_class && win.get_wm_class()) || 'window';
+                if (rectsEqual(cur, rect, DRIFT_EPSILON)) {
+                    console.log(`[window-memory] ${cls}: ok (${cur.x},${cur.y} ${cur.width}x${cur.height})`);
+                    continue;
+                }
 
                 // Only restore if the saved rect still makes sense: it must
                 // overlap some current work area by at least MIN_VISIBLE_FRACTION.
@@ -225,21 +230,26 @@ export default class WindowMemoryExtension {
                 if (!fits)
                     continue;
 
+                console.log(`[window-memory] ${cls}: restore (${cur.x},${cur.y} ${cur.width}x${cur.height}) -> (${rect.x},${rect.y} ${rect.width}x${rect.height})`);
                 win.move_resize_frame(false, rect.x, rect.y, rect.width, rect.height);
                 restored++;
             } catch (e) {
                 logError(e, 'window-memory: failed to restore window');
             }
         }
+        if (restored > 0)
+            console.log(`[window-memory] restored ${restored} window(s) after wake`);
+        if (!finalPass)
+            return; // more passes coming; keep frozen until the last one
+        this._frozen = false;
+        this._restoreTimeouts = [];
         this._snapshot = null;
         this._blankedAtUs = 0;
-        // Re-sync rolling rects to reality after restore.
+        // Re-sync rolling rects to reality after the final pass.
         for (const [win, entry] of this._saved) {
             try {
                 entry.rect = rectOf(win);
             } catch (e) { /* window gone */ }
         }
-        if (restored > 0)
-            console.log(`[window-memory] restored ${restored} window(s) after wake`);
     }
 }
