@@ -143,6 +143,14 @@ export default class WindowMemoryExtension {
     }
 
     _onWindowGeometryChanged(win) {
+        // Log every position change so we can see exactly when windows move.
+        try {
+            const r = win.get_frame_rect();
+            const cls = win.get_wm_class?.() ?? 'window';
+            const blanked = this._blankedAtUs ? ' (blank)' : '';
+            console.log(`[window-memory] move ${cls}: ${r.x},${r.y} ${r.width}x${r.height}${blanked}`);
+        } catch (e) { /* window died */ }
+
         if (this._frozen)
             return;
         // Only learn positions while the layout has been quiet for a moment;
