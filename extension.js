@@ -126,6 +126,7 @@ export default class WindowMemoryExtension {
             this._snapshot = new Map();
             for (const [win, entry] of this._saved)
                 this._snapshot.set(win, { ...entry.rect });
+            console.log(`[window-memory] snap ${win.get_wm_class?.() ?? '?'} id=${win.get_id?.()} ${entry.rect.x},${entry.rect.y} ${entry.rect.width}x${entry.rect.height}`);
             this._lastWakeRestore = 0;
             console.log(`[window-memory] screen blanked — snapshot of ${this._snapshot.size} window(s)`);
             // Hard stop 40s from now in case the wake event never comes.
@@ -154,8 +155,13 @@ export default class WindowMemoryExtension {
     }
 
     _noteLayoutEvent() {
-        const n = global.display.get_n_monitors();
-        console.log(`[window-memory] layout event: ${n} monitor(s)`);
+        const ws = global.display.get_workspace_manager().get_active_workspace();
+        const ms = [];
+        for (let i = 0; i < global.display.get_n_monitors(); i++) {
+            const a = ws.get_work_area_for_monitor(i);
+            ms.push(`${i}:${a.x},${a.y} ${a.width}x${a.height}`);
+        }
+        console.log(`[window-memory] layout event (${global.display.get_n_monitors()} monitors): ${ms.join(' | ')}`);
         if (!this._snapshot || !this._blankedAtUs)
             return;
         if (GLib.get_monotonic_time() - this._blankedAtUs > WAKE_WINDOW_US)
@@ -189,8 +195,10 @@ export default class WindowMemoryExtension {
 
                 const cur = rectOf(win);
                 const cls = (win.get_wm_class && win.get_wm_class()) || 'window';
-                if (rectsEqual(cur, rect, DRIFT_EPSILON))
+                if (rectsEqual(cur, rect, DRIFT_EPSILON)) {
+                    console.log(`[window-memory] pass ok ${cls} (${cur.x},${cur.y})`);
                     continue;
+                }
 
                 const savedArea = rect.width * rect.height;
                 const fits = workareas.some(a => {
