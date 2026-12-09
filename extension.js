@@ -49,8 +49,9 @@ export default class WindowMemoryExtension {
             this._track(win);
         this._signals.push([global.display, global.display.connect('window-created', (_d, win) => this._track(win))]);
 
-        // Freeze the rolling map while blanked so re-layout signals don't
-        // overwrite the pre-blank geometry.
+        // Screen blank can surface as (a) the screensaver locking, or (b) a
+        // DPMS power-save transition on the Mutter side. Listen to both; the
+        // second is what fires on most blank configurations.
         this._screensaverSub = Gio.DBus.session.signal_subscribe(
             'org.gnome.ScreenSaver',
             'org.gnome.ScreenSaver',
@@ -66,7 +67,30 @@ export default class WindowMemoryExtension {
                     logError(e, 'window-memory: bad ActiveChanged payload');
                     return;
                 }
-                this._onScreenActiveChanged(active);
+                this._onBlank(active);
+            });
+        this._powerSaveSub = Gio.DBus.session.signal_subscribe(
+            'org.gnome.Mutter.DisplayConfig',
+            'org.freedesktop.DBus.Properties',
+            'PropertiesChanged',
+            '/org/gnome/Mutter/DisplayConfig',
+            null,
+            Gio.DBusSignalFlags.NONE,
+            (_conn, _sender, _path, _iface, _signal, params) => {
+                try {
+                    const unpacked = params.deep_unpack();
+                    if (unpacked[0] !== 'org.gnome.Mutter.DisplayConfig')
+                        return;
+                    const changed = unpacked[1] || {};
+                    if (!('PowerSaveMode' in changed))
+                        return;
+                    let mode = changed.PowerSaveMode;
+                    if (mode && typeof mode === 'object' && mode.deep_unpack)
+                        mode = mode.deep_unpack();
+                    this._onBlank(mode !== 0);
+                } catch (e) {
+                    logError(e, 'window-memory: bad PowerSaveMode payload');
+                }
             });
 
         // Monitors re-enumerating shortly after a blank is our other wake cue.
@@ -90,6 +114,10 @@ export default class WindowMemoryExtension {
         if (this._screensaverSub) {
             Gio.DBus.session.signal_unsubscribe(this._screensaverSub);
             this._screensaverSub = null;
+        }
+        if (this._powerSaveSub) {
+            Gio.DBus.session.signal_unsubscribe(this._powerSaveSub);
+            this._powerSaveSub = null;
         }
         if (this._monitorsChangedId) {
             global.backend.get_monitor_manager().disconnect(this._monitorsChangedId);
@@ -133,9 +161,12 @@ export default class WindowMemoryExtension {
         return win.get_window_type() === Meta.WindowType.NORMAL;
     }
 
-    _onScreenActiveChanged(active) {
-        if (active) {
-            // Screen just blanked: freeze tracking and snapshot.
+    _onBlank(blanked) {
+        if (blanked) {
+            // Screen blanked: freeze tracking and snapshot once. Ignore
+            // repeat blank signals until we wake.
+            if (this._blankedAtUs)
+                return;
             this._blankedAtUs = GLib.get_monotonic_time();
             this._frozen = true;
             this._snapshot = new Map();
