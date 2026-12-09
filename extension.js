@@ -38,6 +38,7 @@ function rectsEqual(a, b, eps = TRACK_EPSILON) {
 
 export default class WindowMemoryExtension {
     enable() {
+        console.log('[window-memory] enabled (v3)');
         this._saved = new Map();      // Meta.Window -> rect (rolling, pre-blank state)
         this._snapshot = null;        // deep copy taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
@@ -171,11 +172,14 @@ export default class WindowMemoryExtension {
             this._snapshot = new Map();
             for (const [win, entry] of this._saved)
                 this._snapshot.set(win, { ...entry.rect });
+            console.log(`[window-memory] screen blanked — snapshot of ${this._snapshot.size} window(s)`);
             return;
         }
         // Woke up.
-        if (this._blankedAtUs)
+        if (this._blankedAtUs) {
+            console.log('[window-memory] wake detected — scheduling restore passes');
             this._scheduleRestore();
+        }
     }
 
     _scheduleRestore() {

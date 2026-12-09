@@ -1,6 +1,6 @@
 {
     "name": "Window Memory",
-    "description": "Remembers window positions and sizes when the screen blanks, and restores them when it wakes — for displays that re-negotiate modes on resume.",
+    "description": "Remembers window positions and sizes when the screen blanks, and restores them when it wakes \u2014 for displays that re-negotiate modes on resume.",
     "uuid": "windowmemory@nicklasl",
     "url": "",
     "shell-version": [
@@ -11,5 +11,5 @@
         "49",
         "50"
     ],
-    "version": 2
+    "version": 3
 }
