@@ -20,10 +20,10 @@ import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const RESTORE_PASSES_MS = [1000, 3000, 6000]; // re-apply several times: GNOME often re-lays out twice after a wake
+const RESTORE_PASSES_MS = [1000, 2500, 5000, 8000, 12000, 16000]; // keep correcting for as long as the wake re-layout may still be settling
 const TRACK_EPSILON = 2;         // px; ignore sub-pixel jitter when comparing rects
 const DRIFT_EPSILON = 4;         // px; a window counts as "moved" beyond this
-const MONITOR_CHANGE_WINDOW_US = 10 * 1000 * 1000; // monitors-changed counts as wake within 10s of a blank
+const MONITOR_CHANGE_WINDOW_US = 25 * 1000 * 1000; // monitors-changed counts as wake within 25s of a blank
 const MIN_VISIBLE_FRACTION = 0.2; // saved rect must overlap some work area by at least this fraction to be restorable
 
 function rectOf(win) {
@@ -38,7 +38,7 @@ function rectsEqual(a, b, eps = TRACK_EPSILON) {
 
 export default class WindowMemoryExtension {
     enable() {
-        console.log('[window-memory] enabled (v5)');
+        console.log('[window-memory] enabled (v6)');
         this._saved = new Map();      // Meta.Window -> rect (rolling, pre-blank state)
         this._snapshot = null;        // deep copy taken when the screen blanks
         this._blankedAtUs = 0;        // GLib.get_monotonic_time() at last blank
@@ -133,10 +133,8 @@ export default class WindowMemoryExtension {
     _onBlank(blanked) {
         console.log(`[window-memory] _onBlank(${blanked})`);
         if (blanked) {
-            // Screen blanked: freeze tracking and snapshot once. Ignore
-            // repeat blank signals until we wake.
-            if (this._blankedAtUs)
-                return;
+            // Screen blanked: (re)snapshot and freeze tracking. A repeated
+            // blank just re-snapshots the pre-wake state.
             this._blankedAtUs = GLib.get_monotonic_time();
             this._frozen = true;
             this._snapshot = new Map();
@@ -217,8 +215,8 @@ export default class WindowMemoryExtension {
             return; // more passes coming; keep frozen until the last one
         this._frozen = false;
         this._restoreTimeouts = [];
-        this._snapshot = null;
-        this._blankedAtUs = 0;
+        // Keep _snapshot and _blankedAtUs so monitors-changed shortly after
+        // the wake can re-trigger restore passes. Cleared on next blank.
         // Re-sync rolling rects to reality after the final pass.
         for (const [win, entry] of this._saved) {
             try {
